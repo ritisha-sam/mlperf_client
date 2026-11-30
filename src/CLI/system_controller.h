@@ -40,7 +40,7 @@ class SystemController {
   SystemController(const std::string& json_config_path,
                    std::shared_ptr<cil::Unpacker> unpacker,
                    const std::string& output_dir, const std::string& data_dir,
-                   const bool skip_failed_prompts);
+                   const bool skip_failed_prompts, const bool wpr_enabled);
   ~SystemController();
   /**
    * @brief Loads and verifies the tool configuration.
@@ -195,6 +195,7 @@ class SystemController {
   const std::string data_dir_;
   const bool skip_failed_prompts_;
   std::string csv_export_path_;
+  const bool wpr_enabled_;
 };
 
 }  // namespace cli

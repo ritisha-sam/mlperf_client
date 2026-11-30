@@ -37,6 +37,12 @@ class BenchmarkRunner {
                                            // sizes only (no download or copy)
     std::optional<int> device_id;  // override device id during preparation
 
+    // ---- WPR (Windows Performance Recorder) integration ----
+    // WPR recording always uses the 'diskio' profile to capture disk I/O and
+    // generate stage-wise statistics.
+    bool wpr_enabled = false;  // enable WPR recording
+    // ---- WPR integration end ----
+
     // Needed for preparation stage, must not be empty
     // These paths are used to locate the schemas for various validation during
     // preparation step
@@ -90,6 +96,14 @@ class BenchmarkRunner {
 
   int GetTotalStages() const;
   int GetStageIndex(const std::string& stage_name) const;
+  const std::vector<std::string>& GetStageOrder() const;
+
+  // ---- WPR Helper Methods ----
+  // Generate filename for scenario WPR capture:
+  // <scenario_name>_<ep_name>_<timestamp>.etl
+  static std::string GenerateScenarioFilename(const std::string& scenario_name,
+                                              const std::string& ep_name);
+  // ---- WPR Helper Methods End ----
 
   using PreparedEPList =
       std::vector<std::pair<ExecutionProviderConfig, std::string>>;
@@ -301,6 +315,9 @@ class BenchmarkRunner {
   bool collect_file_sizes_only_;
   std::map<std::string, uint64_t> file_sizes_;
   std::map<std::string, FileInfo> file_infos_;
+
+  // WPR parameters
+  bool wpr_enabled_ = false;
 };
 
 }  // namespace cil

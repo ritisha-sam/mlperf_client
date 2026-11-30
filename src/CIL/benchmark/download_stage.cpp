@@ -1,6 +1,7 @@
 #include "download_stage.h"
 
 #include <algorithm>
+#include <chrono>
 #include <iostream>
 #include <string>
 #include <unordered_map>

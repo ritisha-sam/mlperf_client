@@ -3,6 +3,13 @@
 #include <algorithm>
 #include <unordered_map>
 #include <unordered_set>
+#ifdef _WIN32
+#include <chrono>
+#include <iomanip>
+#include <iostream>
+#include <sstream>
+#include "wpr_recorder.h"
+#endif
 
 #include "benchmark_stage.h"
 #include "data_verification_stage.h"
@@ -98,7 +105,8 @@ BenchmarkRunner::BenchmarkRunner(Params& params)
       results_logger_(std::make_unique<BenchmarkLogger>(params.output_dir)),
       logger_(params.logger),
       enumerate_only_(params.enumerate_only),
-      collect_file_sizes_only_(params.collect_file_sizes_only) {
+      collect_file_sizes_only_(params.collect_file_sizes_only),
+      wpr_enabled_(params.wpr_enabled) {
   if (!logger_) {
     throw std::invalid_argument("Logger is not provided.");
   }
@@ -423,9 +431,80 @@ bool BenchmarkRunner::Run() {
   for (int i = 0; i < scenarios.size(); ++i) {
     const auto& scenario = scenarios[i];
 
+#ifdef _WIN32
+    // Declared at loop-body scope (not inside the block below) because they
+    // are shared by multiple #ifdef _WIN32 sections in this loop iteration.
+    // Guarded here so non-Windows builds never see the WPR-only type.
+    std::unique_ptr<cil::WPRRecorder> scenario_wpr;
+    std::map<std::string, std::pair<uint64_t, uint64_t>> stage_timestamps;
+    uint64_t scenario_wpr_start_us = 0;
+    if (wpr_enabled_) {
+      scenario_wpr = std::make_unique<cil::WPRRecorder>();
+      if (!scenario_wpr->Initialize()) {
+        LOG4CXX_ERROR(logger_,
+                      "Failed to initialize WPR recorder for scenario: "
+                          << scenario.GetDisplayName());
+        was_error = true;
+        break;
+      } else {
+        const auto& eps = scenario.GetExecutionProviders();
+        std::string ep_name =
+            eps.empty() ? "unknown_ep" : eps[0].GetFullName();
+        std::string filename =
+            GenerateScenarioFilename(scenario.GetDisplayName(), ep_name);
+
+        // Capture timestamp BEFORE StartRecording to minimize offset error
+        // CSV timestamps are relative to when WPR started internally, so we
+        // need the system clock time closest to that moment.
+        uint64_t wpr_start_capture_us =
+            std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::system_clock::now().time_since_epoch())
+                .count();
+
+        if (!scenario_wpr->StartRecording(
+                cil::WPRRecorder::kProfileDiskIO, filename)) {
+          LOG4CXX_ERROR(logger_,
+                        "Failed to start WPR recording: "
+                            << scenario_wpr->GetLastError());
+          scenario_wpr.reset();
+          was_error = true;
+          break;
+        } else {
+          // Use the timestamp captured BEFORE StartRecording
+          scenario_wpr_start_us = wpr_start_capture_us;
+        }
+      }
+    }
+#endif
+
     ScenarioData scenario_data;
 
+    std::string prev_stage_name = "";
     for (const auto& stage_name : stage_order_) {
+#ifdef _WIN32
+      // Capture stage timestamps for WPR filtering (in microseconds)
+      if (wpr_enabled_ && scenario_wpr) {
+        auto stage_start = std::chrono::system_clock::now();
+        uint64_t stage_start_us =
+            std::chrono::duration_cast<std::chrono::microseconds>(
+                stage_start.time_since_epoch())
+                .count();
+
+        // Update end time of previous stage (by name, not rbegin)
+        if (!prev_stage_name.empty() &&
+            stage_timestamps.count(prev_stage_name)) {
+          stage_timestamps[prev_stage_name].second = stage_start_us;
+        }
+
+        // Open the CURRENT stage's start time
+        stage_timestamps[stage_name] = {stage_start_us, 0};
+
+        // Remember this stage as "previous" for the next iteration
+        prev_stage_name = std::string(stage_name);
+      }
+#endif
+
+      //Every stage Run()
       if (!on_enter_stage_(stage_name, i) ||
           !stages_[stage_name]->Run(scenario, scenario_data,
                                     progress_reporter) &&
@@ -434,6 +513,77 @@ bool BenchmarkRunner::Run() {
         break;
       }
     }
+
+#ifdef _WIN32
+    if (wpr_enabled_ && scenario_wpr && scenario_wpr->IsRecording()) {
+      // Update end time of last stage (use tracked prev_stage_name)
+      if (!prev_stage_name.empty() &&
+          stage_timestamps.count(prev_stage_name)) {
+        auto stage_end = std::chrono::system_clock::now();
+        uint64_t stage_end_us =
+            std::chrono::duration_cast<std::chrono::microseconds>(
+                stage_end.time_since_epoch())
+                .count();
+        stage_timestamps[prev_stage_name].second = stage_end_us;
+      }
+
+      if (!scenario_wpr->StopRecording()) {
+        LOG4CXX_ERROR(logger_,
+                      "Failed to stop WPR recording: "
+                          << scenario_wpr->GetLastError());
+      } else {
+        // Wait for ETL file to be fully flushed to disk (xperf needs file to
+        // be complete).
+        
+        LOG4CXX_INFO(logger_, "Capturing and Extracting Stage-wise Disk I/O...\nThis may take few minutes..");
+        std::this_thread::sleep_for(std::chrono::milliseconds(1000));
+
+        // Extract stage-wise statistics (always supported for the 'diskio'
+        // profile, which is the only profile used).
+        // Get the actual ETL file (full path) that was created by WPR (not
+        // generate a new one!)
+        std::filesystem::path etl_path(scenario_wpr->GetLastOutputFile());
+
+        // Step 1: Convert ETL to CSV (decoupled method)
+        if (!scenario_wpr->ConvertETLToCSV(etl_path.string())) {
+          LOG4CXX_ERROR(logger_,
+                        "Failed to convert ETL to CSV: "
+                            << scenario_wpr->GetLastError());
+          continue;
+        }
+
+        // Get CSV filename (ETL file with .csv extension)
+        std::filesystem::path csv_path = etl_path;
+        csv_path.replace_extension(".csv");
+        std::string csv_file = csv_path.string();
+
+        // Step 2: Extract stage-wise I/O statistics
+        // (CSV consumers detect the column-header row dynamically, so no
+        // separate trim step is needed regardless of WPR profile.)
+        auto stage_stats = scenario_wpr->ExtractStageWiseDiskIOStatsFromCSV(
+            csv_file, stage_timestamps, scenario_wpr_start_us);
+
+        scenario_wpr->PrintStageWiseStats(stage_stats, GetStageOrder(),
+                                          stage_timestamps);
+
+        std::filesystem::path csv_filename_path = csv_path.filename();
+        csv_filename_path.replace_extension();
+        std::string output_file_base =
+            (std::filesystem::path(scenario_wpr->GetOutputDirectory()) /
+             csv_filename_path)
+                .string();
+
+        if (!scenario_wpr->SaveStageWiseStatsToJSON(stage_stats,
+                                                    output_file_base)) {
+          LOG4CXX_ERROR(logger_,
+                        "Failed to save stage-wise statistics: "
+                            << scenario_wpr->GetLastError());
+        }
+      }
+      scenario_wpr.reset();
+    }
+#endif
+
     if (enumerate_only_) prepared_eps_.push_back(scenario_data.prepared_eps);
     if (collect_file_sizes_only_) {
       for (const auto& [url, info] : scenario_data.file_sizes) {
@@ -452,6 +602,21 @@ int BenchmarkRunner::GetStageIndex(const std::string& stage_name) const {
   auto it = std::find(stage_order_.begin(), stage_order_.end(), stage_name);
   return it == stage_order_.end() ? -1
                                   : std::distance(stage_order_.begin(), it);
+}
+
+const std::vector<std::string>& BenchmarkRunner::GetStageOrder() const {
+  return stage_order_;
+}
+
+std::string BenchmarkRunner::GenerateScenarioFilename(
+    const std::string& scenario_name, const std::string& ep_name) {
+  // Generate filename: <scenario_name>_<ep_name>_<timestamp>.etl
+  auto now = std::chrono::system_clock::now();
+  auto time_t = std::chrono::system_clock::to_time_t(now);
+  std::stringstream ss;
+  ss << scenario_name << "_" << ep_name << "_"
+     << std::put_time(std::localtime(&time_t), "%Y%m%d_%H%M%S") << ".etl";
+  return ss.str();
 }
 
 void BenchmarkRunner::AddCustomStage(const std::string& name,
